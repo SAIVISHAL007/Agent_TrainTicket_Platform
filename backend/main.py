@@ -47,7 +47,9 @@ class BookRequest(BaseModel):
     is_bot: bool = False
     architecture_mode: str = "HYBRID_PROPOSED"
     auto_confirm: bool = False
+    is_benchmark: bool = False
     last_pnr: Optional[str] = None
+    last_confirmed_pnr: Optional[str] = None
     history: list = []
 
 
@@ -82,7 +84,9 @@ async def book_ticket(req: BookRequest) -> Dict:
         is_bot=req.is_bot,
         architecture_mode=req.architecture_mode,
         auto_confirm=req.auto_confirm,
+        is_benchmark=req.is_benchmark,
         last_pnr=req.last_pnr,
+        last_confirmed_pnr=req.last_confirmed_pnr,
         history=req.history,
     )
 

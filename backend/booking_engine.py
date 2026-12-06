@@ -396,24 +396,25 @@ class TransactionalBookingEngine:
                     seat_ids.append(r["seat_id"])
                     total_fare += float(r["fare_inr"])
 
-                # Record primary booking row for group PNR
+                # Record booking row for group PNR with all seat IDs
+                joined_seats = ", ".join(seat_ids)
                 cur.execute(
                     """
                     INSERT INTO bookings
                     (pnr, user_token, train_no, coach_class, seat_id, status, wl_position, agent_reasoning, created_at)
                     VALUES (?, ?, ?, ?, ?, 'HELD', NULL, ?, ?);
                     """,
-                    (pnr, user_token, train_no, coach_class, seat_ids[0], f"{agent_reasoning} | GROUP({','.join(seat_ids)})", now),
+                    (pnr, user_token, train_no, coach_class, joined_seats, f"{agent_reasoning} | GROUP({joined_seats})", now),
                 )
                 cur.execute("COMMIT;")
                 return {
                     "status": "HELD",
                     "pnr": pnr,
-                    "seat_id": ", ".join(seat_ids),
+                    "seat_id": joined_seats,
                     "train_no": train_no,
                     "coach_class": coach_class,
                     "fare_inr": total_fare,
-                    "message": f"120s Group HELD lock on {quantity} seats: {', '.join(seat_ids)} (Total ₹{total_fare:,.0f})",
+                    "message": f"120s Group HELD lock on {quantity} seats: {joined_seats} (Total ₹{total_fare:,.0f})",
                 }
             except Exception:
                 cur.execute("ROLLBACK;")
@@ -474,23 +475,36 @@ class TransactionalBookingEngine:
                     cur.execute("ROLLBACK;")
                     return {"ok": False, "message": f"PNR {pnr} is not HELD."}
 
-                seat_id = booking["seat_id"]
+                held_rows = cur.execute(
+                    "SELECT seat_id FROM seats WHERE held_pnr = ? AND status = 'HELD';",
+                    (pnr,),
+                ).fetchall()
+                seat_ids = [r["seat_id"] for r in held_rows] or ([booking["seat_id"]] if booking["seat_id"] else [])
+
                 cur.execute(
                     """
                     UPDATE seats
                     SET status = 'AVAILABLE', held_pnr = NULL, hold_expires_at = NULL, version = version + 1
-                    WHERE seat_id = ?;
+                    WHERE held_pnr = ? AND status = 'HELD';
                     """,
-                    (seat_id,),
+                    (pnr,),
                 )
                 cur.execute("UPDATE bookings SET status = 'FAILED', seat_id = NULL WHERE pnr = ?;", (pnr,))
-                promoted = self._promote_waitlist_in_tx(cur, booking["train_no"], seat_id)
+
+                promoted_list = []
+                for sid in seat_ids:
+                    p = self._promote_waitlist_in_tx(cur, booking["train_no"], sid)
+                    if p:
+                        promoted_list.append(p)
+                promoted = promoted_list[0] if promoted_list else None
+                released_str = ", ".join(seat_ids)
+
                 cur.execute(
                     "INSERT INTO audit_logs (event_type, message, details, created_at) VALUES (?, ?, ?, ?);",
-                    ("RECOVERY_TIMEOUT", f"{reason} on {pnr}; released {seat_id}", f"promoted={promoted['pnr'] if promoted else 'NONE'}", time.time()),
+                    ("RECOVERY_TIMEOUT", f"{reason} on {pnr}; released {released_str}", f"promoted_count={len(promoted_list)}", time.time()),
                 )
                 cur.execute("COMMIT;")
-                return {"ok": True, "released_seat": seat_id, "promoted": promoted}
+                return {"ok": True, "released_seat": released_str, "promoted": promoted, "promoted_all": promoted_list}
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
@@ -513,23 +527,36 @@ class TransactionalBookingEngine:
                     cur.execute("ROLLBACK;")
                     return {"ok": False, "message": f"PNR {pnr} is not CONFIRMED."}
 
-                seat_id = booking["seat_id"]
+                conf_rows = cur.execute(
+                    "SELECT seat_id FROM seats WHERE held_pnr = ? AND status = 'CONFIRMED';",
+                    (pnr,),
+                ).fetchall()
+                seat_ids = [r["seat_id"] for r in conf_rows] or ([booking["seat_id"]] if booking["seat_id"] else [])
+
                 cur.execute(
                     """
                     UPDATE seats
                     SET status = 'AVAILABLE', held_pnr = NULL, hold_expires_at = NULL, version = version + 1
-                    WHERE seat_id = ?;
+                    WHERE held_pnr = ? AND status = 'CONFIRMED';
                     """,
-                    (seat_id,),
+                    (pnr,),
                 )
                 cur.execute("UPDATE bookings SET status = 'CANCELLED', seat_id = NULL WHERE pnr = ?;", (pnr,))
-                promoted = self._promote_waitlist_in_tx(cur, booking["train_no"], seat_id)
+
+                promoted_list = []
+                for sid in seat_ids:
+                    p = self._promote_waitlist_in_tx(cur, booking["train_no"], sid)
+                    if p:
+                        promoted_list.append(p)
+                promoted = promoted_list[0] if promoted_list else None
+                released_str = ", ".join(seat_ids)
+
                 cur.execute(
                     "INSERT INTO audit_logs (event_type, message, details, created_at) VALUES (?, ?, ?, ?);",
-                    ("USER_CANCEL", f"Cancelled {pnr}; freed {seat_id}", f"promoted={promoted['pnr'] if promoted else 'NONE'}", time.time()),
+                    ("USER_CANCEL", f"Cancelled {pnr}; freed {released_str}", f"promoted_count={len(promoted_list)}", time.time()),
                 )
                 cur.execute("COMMIT;")
-                return {"ok": True, "pnr": pnr, "released_seat": seat_id, "promoted": promoted}
+                return {"ok": True, "pnr": pnr, "released_seat": released_str, "promoted": promoted, "promoted_all": promoted_list}
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise

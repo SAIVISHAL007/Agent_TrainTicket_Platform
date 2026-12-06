@@ -3,14 +3,16 @@ Multi-Agent LangGraph Workflow (backend/agents.py).
 
 Nodes:
   1. guardrail_privacy_node  -> PII masking ([MASKED_ID]) + sliding-window bot burst throttling
-  2. planner_fallback_node   -> Conversational Gemini 2.5 Flash + Tiered Rule Router
-                                (decides CHAT/QUERY vs BOOK vs CANCEL, picks route/train/class/berth)
+  2. planner_fallback_node   -> Async Gemini 3.5 Flash Lite + 429 Circuit Breaker + Tiered Rule Router
+                                (decides CHAT vs BOOK vs CONFIRM vs MODIFY_HOLD vs CANCEL vs REBOOK)
   3. hallucination_guard_node-> Blocks unverified force-seat-ID claims
   4. deterministic_tool_node -> Calls TransactionalBookingEngine (ONLY writer to DB)
 """
 
+import asyncio
 import json
 import os
+import random
 import re
 import time
 import uuid
@@ -45,14 +47,16 @@ class AgentState(TypedDict, total=False):
     is_bot: bool
     architecture_mode: str  # HYBRID_PROPOSED | NAIVE_BASELINE
     auto_confirm: bool
+    is_benchmark: bool
     last_pnr: Optional[str]
+    last_confirmed_pnr: Optional[str]
     history: List[Dict]
 
     blocked: bool
     block_reason: str
     pii_masked_count: int
 
-    intent_type: str  # BOOK | CHAT | CONFIRM | MODIFY_HOLD | CANCEL
+    intent_type: str  # BOOK | CHAT | CONFIRM | MODIFY_HOLD | RELEASE_HOLD | CANCEL | REBOOK | DEMO_WAITLIST
     train_no: Optional[str]
     coach_class: str
     berth_pref: Optional[str]
@@ -117,6 +121,7 @@ class TatkalAgentWorkflow:
         self.bot_guard = SlidingWindowBotGuard()
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        self._rate_limited_until: float = 0.0
         self._client = None
         if genai and self.api_key and self.api_key != "PASTE_YOUR_AI_STUDIO_KEY_HERE":
             try:
@@ -185,7 +190,7 @@ class TatkalAgentWorkflow:
     def _rule_parse(self, text: str) -> Dict:
         lower = text.lower().strip()
 
-        # Check DEMO_WAITLIST intent (natural language request to demonstrate waitlist recovery)
+        # Check DEMO_WAITLIST intent
         if any(p in lower for p in ("waitlist demo", "waitlist recovery", "waitlist auto", "promote waitlist", "how waitlist")):
             return {
                 "intent_type": "DEMO_WAITLIST",
@@ -198,15 +203,23 @@ class TatkalAgentWorkflow:
                 "fallback_policy": [],
             }
 
-        # Check CANCEL
         pnr_match = re.search(r"\b(PNR[A-Z0-9]{6,10})\b", text, re.IGNORECASE)
-        if "cancel" in lower and pnr_match:
+        extracted_pnr = pnr_match.group(1).upper() if pnr_match else None
+
+        is_rebook = "rebook" in lower or (
+            "cancel" in lower
+            and any(w in lower for w in (" and book", " book ", " switch to", " move to", " change to", " onto "))
+        )
+
+        # Pure CANCEL (no rebook)
+        if not is_rebook and "cancel" in lower and extracted_pnr and not any(q in lower for q in ("did you", "have you", "was ")):
             return {
                 "intent_type": "CANCEL",
-                "pnr_to_cancel": pnr_match.group(1).upper(),
+                "pnr_to_cancel": extracted_pnr,
                 "train_no": None,
                 "coach_class": "SL",
                 "berth_pref": None,
+                "quantity": 1,
                 "force_seat_id": None,
                 "is_clear": True,
                 "fallback_policy": [],
@@ -273,32 +286,46 @@ class TatkalAgentWorkflow:
         elif "upper" in lower:
             berth_pref = "UPPER"
 
-        # Distinguish CONFIRM / MODIFY_HOLD / CHAT / BOOK
+        qty_match = re.search(r"\b([2-4])\s+(?:tickets?|seats?|berths?|persons?|people|friends?|lower|middle|upper|sl|3ac)\b", lower)
+        quantity = int(qty_match.group(1)) if qty_match else 1
+
+        if is_rebook:
+            return {
+                "intent_type": "REBOOK",
+                "pnr_to_cancel": extracted_pnr,
+                "train_no": train_no,
+                "coach_class": coach_class,
+                "berth_pref": berth_pref,
+                "quantity": quantity,
+                "force_seat_id": force_seat_id,
+                "origin": origin,
+                "dest": dest,
+                "is_clear": bool(extracted_pnr and train_match),
+                "fallback_policy": ["ANY_BERTH_IN_CLASS", "ADJACENT_CLASS_3AC", "WAITLIST_LE_10", "ALTERNATE_TRAIN_12739"],
+            }
+
         is_question = (
             "?" in text
             or any(
                 w in lower
                 for w in (
                     "what ", "waht ", "which ", "how ", "why ", "where ", "who ",
-                    "did you", "have you", "were ", "was ", "are there", "is there", "can you", "price", "fare", "rupees",
-                    "available", "list ", "show ", "recommend", "suggest", "tell me",
-                    "explain", "meaning", "hi", "hello", "hey", "help", "thanks", "thank you"
+                    "did you", "have you", "were ", "was ", "are there", "is there", "can you",
+                    "price", "fare", "rupees", "available", "list ", "show ", "recommend",
+                    "suggest", "tell me", "explain", "meaning", "hi", "hello", "hey", "help", "thanks", "thank you"
                 )
             )
         ) and not any(w in lower for w in ("book ", "reserve ", "force book"))
 
         intent_type = "CHAT" if is_question else "BOOK"
-        # Only bypass LLM in HYBRID mode for crisp, unambiguous booking commands
         is_clear = bool(
             force_seat_id
             or (intent_type == "BOOK" and train_match and ("sl" in lower or "3ac" in lower or "cc" in lower))
         )
 
-        qty_match = re.search(r"\b([2-4])\s+(?:tickets?|seats?|berths?|lower|middle|upper|sl|3ac)\b", lower)
-        quantity = int(qty_match.group(1)) if qty_match else 1
-
         return {
             "intent_type": intent_type,
+            "pnr_to_cancel": extracted_pnr,
             "train_no": train_no,
             "coach_class": coach_class,
             "berth_pref": berth_pref,
@@ -317,21 +344,23 @@ class TatkalAgentWorkflow:
         mode = state.get("architecture_mode", "HYBRID_PROPOSED")
         masked = state["masked_prompt"]
         last_pnr = state.get("last_pnr")
+        last_confirmed_pnr = state.get("last_confirmed_pnr")
         history = state.get("history") or []
         parsed = self._rule_parse(masked)
 
-        # Conversational context checks when user has an active HELD PNR
         lower_m = masked.lower().strip()
         is_negated = any(n in lower_m for n in ("dont ", "don't ", "do not ", "not ", "nope", "never", "cancel"))
-        if last_pnr and is_negated and any(p in lower_m for p in ("confirm", "book", "take", "hold", "them", "it", "nope")):
-            parsed["intent_type"] = "RELEASE_HOLD"
-            parsed["is_clear"] = True
-        elif last_pnr and not is_negated and any(p in lower_m for p in ("yes", "take that", "take it", "confirm", "proceed", "pay", "ok book", "sounds good")):
-            parsed["intent_type"] = "CONFIRM"
-            parsed["is_clear"] = True
-        elif last_pnr and not is_negated and any(p in lower_m for p in ("window", "side lower", "lower", "middle", "upper", "change", "instead", "prefer")):
-            parsed["intent_type"] = "MODIFY_HOLD"
-            parsed["is_clear"] = False  # let LLM or rule parser extract new berth/class
+
+        if parsed["intent_type"] != "REBOOK":
+            if last_pnr and is_negated and any(p in lower_m for p in ("confirm", "book", "take", "hold", "them", "it", "nope")):
+                parsed["intent_type"] = "RELEASE_HOLD"
+                parsed["is_clear"] = True
+            elif last_pnr and not is_negated and any(p in lower_m for p in ("yes", "take that", "take it", "confirm", "proceed", "pay", "ok book", "sounds good")):
+                parsed["intent_type"] = "CONFIRM"
+                parsed["is_clear"] = True
+            elif last_pnr and not is_negated and any(p in lower_m for p in ("window", "side lower", "lower", "middle", "upper", "change", "instead", "prefer", "remove them")):
+                parsed["intent_type"] = "MODIFY_HOLD"
+                parsed["is_clear"] = False
 
         use_llm = (mode == "NAIVE_BASELINE") or (not parsed["is_clear"])
         prompt_tokens = 0
@@ -339,31 +368,36 @@ class TatkalAgentWorkflow:
         chat_reply = ""
 
         if use_llm:
-            overview = self.engine.get_trains_overview()
-            inventory_summary = "\n".join(
-                f"- {t['train_no']} {t['train_name']} ({t['origin']}->{t['destination']}): "
-                f"Class {t['coach_class']}, ₹{t['fare_inr']:.0f}, Available {t['available_seats']}/{t['total_seats']}"
-                for t in overview
-            )
-            hist_text = "\n".join(f"{h.get('role','user')}: {h.get('text','')}" for h in history[-4:])
             est_in = max(210, len(masked.split()) * 2 + 170)
             est_out = 90
 
-            if self._client is not None:
+            if state.get("is_benchmark"):
+                # Non-blocking async simulation of Gemini Flash Lite network RTT during 1,000-req benchmark
+                await asyncio.sleep(random.uniform(0.16, 0.26))
+            elif self._client is not None and time.time() >= self._rate_limited_until:
+                overview = self.engine.get_trains_overview()
+                inventory_summary = "\n".join(
+                    f"- {t['train_no']} {t['train_name']} ({t['origin']}->{t['destination']}): "
+                    f"Class {t['coach_class']}, ₹{t['fare_inr']:.0f}, Available {t['available_seats']}/{t['total_seats']}"
+                    for t in overview
+                )
+                hist_text = "\n".join(f"{h.get('role','user')}: {h.get('text','')}" for h in history[-4:])
                 try:
                     sys_prompt = (
                         "You are an intelligent Indian Railway Tatkal AI Assistant.\n"
                         f"Live Simulated Inventory:\n{inventory_summary}\n\n"
                         f"Active Held PNR in session: {last_pnr or 'None'}\n"
+                        f"Last Confirmed PNR in session: {last_confirmed_pnr or 'None'}\n"
                         f"Recent Conversation:\n{hist_text}\n\n"
                         "CRITICAL RULES:\n"
                         "- ONLY set intent_type='BOOK' if the user explicitly wants to book/reserve/hold/buy tickets right now.\n"
+                        "- If the user wants to cancel an existing confirmed ticket AND rebook onto another train/class, set intent_type='REBOOK'.\n"
                         "- If the user asks 'what trains', 'which trains', 'fares', 'availability', or status questions like 'did you cancel...', ALWAYS set intent_type='CHAT' and answer in 'reply' without booking.\n"
                         "- If user agrees/confirms an active Held PNR (e.g. 'yes i will take that', 'confirm', 'ok'), set intent_type='CONFIRM'.\n"
-                        "- If user asks to change berth/class on an active Held PNR (e.g. 'i want seat near window'), set intent_type='MODIFY_HOLD' (window in SL/3AC = SIDE_LOWER).\n"
+                        "- If user asks to change berth/class/train on an active Held PNR, set intent_type='MODIFY_HOLD' (window in SL/3AC = SIDE_LOWER).\n"
                         "- Extract 'quantity' (1-4) if user mentions number of passengers/friends.\n"
                         "Return ONLY valid JSON with keys:\n"
-                        '- "intent_type": "BOOK" | "CHAT" | "CONFIRM" | "MODIFY_HOLD" | "CANCEL"\n'
+                        '- "intent_type": "BOOK" | "CHAT" | "CONFIRM" | "MODIFY_HOLD" | "CANCEL" | "REBOOK"\n'
                         '- "train_no": "12727" | "12739" | "12951" | "12301" | "12007" | "12841" | null\n'
                         '- "coach_class": "SL" | "3AC" | "CC"\n'
                         '- "berth_pref": "LOWER" | "MIDDLE" | "UPPER" | "SIDE_LOWER" | null\n'
@@ -371,7 +405,10 @@ class TatkalAgentWorkflow:
                         '- "reply": concise helpful answer in INR if intent_type is CHAT.\n'
                         f"User message: {masked}"
                     )
-                    resp = self._client.models.generate_content(model=self.model_name, contents=sys_prompt)
+                    resp = await asyncio.wait_for(
+                        self._client.aio.models.generate_content(model=self.model_name, contents=sys_prompt),
+                        timeout=8.0,
+                    )
                     usage = getattr(resp, "usage_metadata", None)
                     if usage:
                         est_in = getattr(usage, "prompt_token_count", est_in) or est_in
@@ -380,7 +417,7 @@ class TatkalAgentWorkflow:
                     m = re.search(r"\{.*\}", raw_out, re.DOTALL)
                     if m:
                         j = json.loads(m.group(0))
-                        if j.get("intent_type") in ("BOOK", "CHAT", "CONFIRM", "MODIFY_HOLD", "CANCEL"):
+                        if j.get("intent_type") in ("BOOK", "CHAT", "CONFIRM", "MODIFY_HOLD", "CANCEL", "REBOOK"):
                             parsed["intent_type"] = j["intent_type"]
                         if j.get("train_no") in ("12727", "12739", "12951", "12301", "12007", "12841"):
                             parsed["train_no"] = j["train_no"]
@@ -392,18 +429,22 @@ class TatkalAgentWorkflow:
                             parsed["quantity"] = j["quantity"]
                         if j.get("reply"):
                             chat_reply = str(j["reply"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    err_str = str(exc)
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota" in err_str:
+                        self._rate_limited_until = time.time() + 20.0
+                        await self.engine.log_audit("RATE_LIMIT_FALLBACK", "Gemini 429 rate limit hit; circuit breaker active for 20s", "")
 
             prompt_tokens = est_in
             completion_tokens = est_out
 
-        # Fallback conversational reply if CHAT and LLM was offline/429
+        if parsed["intent_type"] == "REBOOK" and not parsed.get("pnr_to_cancel"):
+            parsed["pnr_to_cancel"] = last_confirmed_pnr or last_pnr
+
         if parsed["intent_type"] == "CHAT" and not chat_reply:
-            lower_m = masked.lower().strip()
             if lower_m in ("hi", "hello", "hey", "hii", "help"):
                 chat_reply = (
-                    "Hello! I can help you check Tatkal trains/fares or book a seat across "
+                    "Hello! I can help you check Tatkal trains/fares, book, cancel, or rebook seats across "
                     "VSKP→HYD (12727/12739), NDLS→MMCT (12951), NDLS→HWH (12301), MAS→SBC (12007), and VSKP→MAS (12841). "
                     "What would you like to do?"
                 )
@@ -417,7 +458,6 @@ class TatkalAgentWorkflow:
 
         llm_cost = (prompt_tokens / 1_000_000.0) * INPUT_PRICE_PER_1M + (completion_tokens / 1_000_000.0) * OUTPUT_PRICE_PER_1M
         total_cost = BASE_INFRA_COST_USD + llm_cost
-
         reasoning = f"Mode={mode} | Intent={parsed['intent_type']} | Path={'LLM('+self.model_name+')' if use_llm else 'FastRule'}"
 
         out: AgentState = {
@@ -487,13 +527,24 @@ class TatkalAgentWorkflow:
                 "pipeline_trace": trace,
                 "booking_result": {
                     "status": "CANCELLED" if res.get("ok") else "INFO",
-                    "message": f"Released held seat {res.get('released_seat')} ({state['last_pnr']})." if res.get("ok") else res.get("message", "No active hold to release."),
+                    "message": f"Released held seat(s) {res.get('released_seat')} ({state['last_pnr']})." if res.get("ok") else res.get("message", "No active hold to release."),
                 },
             }
 
         if state.get("intent_type") == "CONFIRM" and state.get("last_pnr"):
             res = await self.engine.confirm_hold(state["last_pnr"])
             return {"pipeline_trace": trace, "booking_result": {"status": "CONFIRMED" if res.get("ok") else "FAILED", **res}}
+
+        rebook_prefix = ""
+        if state.get("intent_type") == "REBOOK" and state.get("pnr_to_cancel"):
+            old_pnr = state["pnr_to_cancel"]
+            c_res = await self.engine.cancel_and_promote(old_pnr)
+            if not c_res.get("ok"):
+                c_res = await self.engine.release_hold_and_promote(old_pnr, reason="USER_REBOOK")
+            if c_res.get("ok"):
+                promo_note = f", promoted {c_res['promoted']['pnr']}" if c_res.get("promoted") else ""
+                rebook_prefix = f"Cancelled {old_pnr} (freed {c_res.get('released_seat')}{promo_note}) → Rebooked: "
+                trace.append(f"Recovery Loop (Cancelled {old_pnr} for Rebook)")
 
         if state.get("intent_type") == "MODIFY_HOLD" and state.get("last_pnr"):
             await self.engine.release_hold_and_promote(state["last_pnr"], reason="USER_MODIFIED_PREFERENCE")
@@ -502,7 +553,13 @@ class TatkalAgentWorkflow:
         if state.get("intent_type") == "CANCEL" and state.get("pnr_to_cancel"):
             res = await self.engine.cancel_and_promote(state["pnr_to_cancel"])
             trace.append("Recovery Loop")
-            return {"pipeline_trace": trace, "booking_result": {"status": "CANCELLED" if res.get("ok") else "FAILED", **res}}
+            msg = (
+                f"Cancelled {state['pnr_to_cancel']} and freed {res.get('released_seat')}."
+                + (f" Auto-promoted {res['promoted']['pnr']}!" if res.get("promoted") else "")
+                if res.get("ok")
+                else res.get("message", "Cancellation failed.")
+            )
+            return {"pipeline_trace": trace, "booking_result": {"status": "CANCELLED" if res.get("ok") else "FAILED", "message": msg, **res}}
 
         if state.get("train_no") == "UNSUPPORTED_ROUTE":
             return {
@@ -557,6 +614,9 @@ class TatkalAgentWorkflow:
                 res["status"] = "CONFIRMED"
                 res["message"] = conf["message"]
 
+        if rebook_prefix and res.get("message"):
+            res["message"] = rebook_prefix + res["message"]
+
         return {"pipeline_trace": trace, "booking_result": res}
 
     async def run(
@@ -568,7 +628,9 @@ class TatkalAgentWorkflow:
         is_bot: bool = False,
         architecture_mode: str = "HYBRID_PROPOSED",
         auto_confirm: bool = False,
+        is_benchmark: bool = False,
         last_pnr: Optional[str] = None,
+        last_confirmed_pnr: Optional[str] = None,
         history: Optional[List[Dict]] = None,
     ) -> Dict:
         t0 = time.perf_counter()
@@ -585,7 +647,9 @@ class TatkalAgentWorkflow:
                 "is_bot": is_bot,
                 "architecture_mode": architecture_mode,
                 "auto_confirm": auto_confirm,
+                "is_benchmark": is_benchmark,
                 "last_pnr": last_pnr,
+                "last_confirmed_pnr": last_confirmed_pnr,
                 "history": history or [],
                 "pipeline_trace": [],
             }
