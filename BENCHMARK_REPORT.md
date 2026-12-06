@@ -1,4 +1,4 @@
-# Tatkal High-Concurrency Benchmark Report (WP1–WP7, CO-1–CO-5)
+# Tatkal High-Concurrency Benchmark Report
 
 ## 1. Test Summary
 - **Total Concurrent Burst**: 1000 requests (`HYBRID_PROPOSED`) vs. 1000 requests (`NAIVE_BASELINE`)
@@ -8,7 +8,7 @@
 - **Simulated Rebookings**: 5 (atomic cancel + rebook onto alternate train)
 - **Hard Invariant (`GROUP BY seat_id HAVING COUNT(*) > 1`)**: **0 Double-Bookings**
 
-## 2. CO-4 Architecture Ablation: Naive LLM Baseline vs. Proposed Hybrid
+## 2. Architecture Ablation: Naive LLM Baseline vs. Proposed Hybrid
 | Metric | Naive LLM Baseline (1,000 Reqs) | Proposed Hybrid (1,000 Reqs) |
 |---|---|---|
 | **Double-Booking Count** | 0 (protected by DB tool) | **0** |
@@ -19,4 +19,4 @@
 
 ## 3. Verification Conclusion
 - **Zero double-bookings** guaranteed under 1,000 concurrent requests via SQLite WAL `BEGIN IMMEDIATE` + per-train `asyncio.Lock`.
-- **Tiered Hybrid Routing** (`FastRule` + `gemini-3.5-flash-lite` with async non-blocking I/O & 429 circuit breaker) improves median latency, increases throughput, and cuts LLM token cost by **78.5%** while preserving full conversational flexibility.
+- **Tiered Hybrid Routing** (`FastRule` + `gemini-3.5-flash-lite` with async non-blocking I/O & 429 circuit breaker) sustains higher burst throughput and cuts LLM token cost by **78.5%** while preserving full conversational flexibility.

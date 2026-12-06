@@ -251,7 +251,7 @@ def write_benchmark_report(s: Dict) -> None:
         if s["naive_cost_per_1k"] > 0
         else 0.0
     )
-    md = f"""# Tatkal High-Concurrency Benchmark Report (WP1–WP7, CO-1–CO-5)
+    md = f"""# Tatkal High-Concurrency Benchmark Report
 
 ## 1. Test Summary
 - **Total Concurrent Burst**: {s['total_requests']} requests (`HYBRID_PROPOSED`) vs. {s['total_requests']} requests (`NAIVE_BASELINE`)
@@ -261,7 +261,7 @@ def write_benchmark_report(s: Dict) -> None:
 - **Simulated Rebookings**: {s.get('rebookings_simulated', 5)} (atomic cancel + rebook onto alternate train)
 - **Hard Invariant (`GROUP BY seat_id HAVING COUNT(*) > 1`)**: **{s['double_bookings']} Double-Bookings**
 
-## 2. CO-4 Architecture Ablation: Naive LLM Baseline vs. Proposed Hybrid
+## 2. Architecture Ablation: Naive LLM Baseline vs. Proposed Hybrid
 | Metric | Naive LLM Baseline (1,000 Reqs) | Proposed Hybrid (1,000 Reqs) |
 |---|---|---|
 | **Double-Booking Count** | 0 (protected by DB tool) | **{s['double_bookings']}** |
